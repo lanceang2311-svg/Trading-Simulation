@@ -23,7 +23,7 @@ from collections import defaultdict
 from typing import Dict, List, Optional
 
 from core import config
-from core.models import OrderBook, now_ms, to_decimal
+from core.models import OrderBook, Side, Trade, now_ms, to_decimal
 
 # Map our trading_pair -> the exchange's own symbol, where they differ.
 SYMBOL_MAP: Dict[str, Dict[str, str]] = {
@@ -55,6 +55,21 @@ def fetch_order_book(exchange: str, trading_pair: str, depth: int = 20) -> Order
         source_ms=raw.get("timestamp"),
         version=_versions[(exchange, trading_pair)],
     )
+
+
+def fetch_trades(exchange: str, trading_pair: str, since_ms: Optional[int] = None, limit: int = 200) -> List[Trade]:
+    """Recent public trades. CCXT's 'side' is the taker (aggressor) side on Binance,
+    Coinbase and Kraken, which the engine's passive-fill model needs."""
+    raw = make_exchange(exchange).fetch_trades(SYMBOL_MAP.get(exchange, {}).get(trading_pair, trading_pair),
+                                               since=since_ms, limit=limit)
+    received = now_ms()
+    out = []
+    for t in raw:
+        side = {"buy": Side.BUY, "sell": Side.SELL}.get(t.get("side"))
+        trade_id = t.get("id") or f"{t.get('timestamp')}-{t.get('price')}-{t.get('amount')}"
+        out.append(Trade(exchange, trading_pair, str(trade_id), to_decimal(str(t["price"])),
+                         to_decimal(str(t["amount"])), received, side))
+    return out
 
 
 def snapshot_all(exchanges: Optional[List[str]] = None, trading_pair: str = "BTC/USDT") -> List[OrderBook]:

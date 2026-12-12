@@ -15,6 +15,7 @@ survive fees? Uses exactly the same engine and strategy code as live trading.
     python -m analytics.backtest --sensitivity    # rerun at several fee levels
     python -m analytics.backtest --latency        # rerun at several order delays
     python -m analytics.backtest --compare        # market making vs arbitrage, maker-fee study
+    python -m analytics.backtest --replay data/recorded/market.db   # run on RECORDED data
 
 Results are written to data/recorded/.
 """
@@ -30,6 +31,7 @@ from typing import Dict, List, Optional
 
 from core import config
 from core.models import ZERO, OrderBook, split_pair
+from data.replay import RecordedMarket
 from data.simulated import SimulatedMarket
 from execution.engine import ExecutionEngine
 from analytics.metrics import fill_summary, max_drawdown, portfolio_value, sharpe_ratio, slippage_bps
@@ -73,13 +75,26 @@ def run_backtest(seconds: int = 3600, seed: int = 42, taker_fee: Optional[Decima
                  jump_prob_per_sec: float = 1 / 900, record_every: int = 5,
                  latency_ms: int = 0, step_ms: int = 1000, competition: float = 0.0,
                  arbitrage: bool = True, market_making: bool = False, maker_fee: Optional[Decimal] = None,
-                 informed_flow: float = 0.0, mm_params: Optional[dict] = None) -> BacktestResult:
+                 informed_flow: float = 0.0, mm_params: Optional[dict] = None,
+                 replay: Optional[str] = None, trading_pair: str = "BTC/USDT") -> BacktestResult:
     """record_every is in simulated seconds. latency_ms delays every order on every
     exchange; use step_ms=100 (or less) so delays under a second can matter.
-    arbitrage / market_making switch each strategy on (separate portfolios)."""
+    arbitrage / market_making switch each strategy on (separate portfolios).
+    replay: path to a database from data/recorder.py; runs on that instead of the simulator
+    (seconds, seed and the simulator settings are then ignored)."""
     venues = _venues(taker_fee, latency_ms, maker_fee)
-    market = SimulatedMarket(seed=seed, jump_prob_per_sec=jump_prob_per_sec, step_ms=step_ms,
-                             competition=competition, informed_flow=informed_flow)
+    if replay:
+        market = RecordedMarket(replay, trading_pair)
+        venues = {k: v for k, v in venues.items() if k in market.exchanges}
+        event_groups = market.groups()
+        total_steps = market.n_groups
+        t0 = None
+    else:
+        market = SimulatedMarket(seed=seed, jump_prob_per_sec=jump_prob_per_sec, step_ms=step_ms,
+                                 competition=competition, informed_flow=informed_flow)
+        event_groups = market.run(seconds)
+        total_steps = int(round(seconds * 1000 / step_ms))
+        t0 = market.start_ms
     pair = market.trading_pair
     base, quote = split_pair(pair)
     engine = ExecutionEngine(venues=venues, run_id=f"bt{seed}")
@@ -90,6 +105,8 @@ def run_backtest(seconds: int = 3600, seed: int = 42, taker_fee: Optional[Decima
     fees = {k: v.taker_fee for k, v in venues.items()}
     trader = ArbTrader(engine, portfolio_id=pid, fees=fees)
     mm = None
+    if market_making and replay and "kraken" not in venues:
+        raise ValueError("market making runs on kraken, which is not in this recording")
     if market_making:
         mm = MarketMaker(engine, trading_pair=pair, **(mm_params or {}))
         engine.deposit(mm.portfolio_id, mm.exchange, quote, config.STARTING_QUOTE_PER_VENUE)
@@ -103,10 +120,14 @@ def run_backtest(seconds: int = 3600, seed: int = 42, taker_fee: Optional[Decima
     ref0 = None
     equity0 = None
 
-    steps_per_record = max(1, round(record_every * 1000 / step_ms))
-    total_steps = int(round(seconds * 1000 / step_ms))
+    record_ms = record_every * 1000
+    next_record = None
     steps_with_opp = 0
-    for i, events in enumerate(market.run(seconds), start=1):
+    for i, events in enumerate(event_groups, start=1):
+        if t0 is None:
+            t0 = events[0].receive_ms
+        if next_record is None:
+            next_record = t0 + record_ms
         for ev in events:
             engine.on_market_event(ev)
             if isinstance(ev, OrderBook):
@@ -127,7 +148,9 @@ def run_backtest(seconds: int = 3600, seed: int = 42, taker_fee: Optional[Decima
             engine.advance_to(engine.now + latency_ms + 1)
             trader.poll()
 
-        if i % steps_per_record == 0 or i == total_steps:
+        if ref0 is not None and (engine.now >= next_record or i == total_steps):
+            while next_record <= engine.now:
+                next_record += record_ms
             ref = sum(b.mid for b in books.values()) / len(books)
             eq = portfolio_value(engine.get_portfolio(pid), {base: ref}, quote)
             res.times.append(engine.now)
@@ -140,13 +163,17 @@ def run_backtest(seconds: int = 3600, seed: int = 42, taker_fee: Optional[Decima
                 res.mm_pnl.append(float(mm_eq - mm_eq0 - mm_base0 * (ref - ref0)))
                 res.mm_inventory.append(float(mm.inventory()))
 
-    res.seconds_with_opportunity = round(steps_with_opp * step_ms / 1000)
+    step_s = step_ms / 1000 if not replay else ((engine.now - t0) / 1000 / max(total_steps, 1) if t0 else 0)
+    res.seconds_with_opportunity = round(steps_with_opp * step_s)
+    if replay:
+        res.seconds = round((engine.now - t0) / 1000) if t0 else 0
     res.trades = trader.records
     res.jumps = market.jumps
     fs = fill_summary([f for f in engine.fills if f.portfolio_id == pid])
     pnl = res.strategy_pnl
     res.summary = {
-        "simulated_seconds": seconds,
+        "data": f"recorded: {replay}" if replay else "simulated",
+        "simulated_seconds": res.seconds,
         "taker_fee_bps": float((taker_fee if taker_fee is not None else config.VENUES["binance"].taker_fee) * 10_000),
         "latency_ms": latency_ms,
         "market_step_ms": step_ms,
@@ -257,16 +284,21 @@ def main() -> None:
     ap.add_argument("--sensitivity", action="store_true", help="rerun at 0, 2, 5, 10, 20 bps fees")
     ap.add_argument("--latency", action="store_true", help="rerun at 0, 100, 250, 500, 1000, 2000 ms delays")
     ap.add_argument("--compare", action="store_true", help="market making vs arbitrage, at several maker fees")
+    ap.add_argument("--replay", default=None, help="run on a database recorded by data/recorder.py")
+    ap.add_argument("--market-making", action="store_true", help="also run the market maker")
+    ap.add_argument("--maker-fee-bps", type=float, default=None)
     ap.add_argument("--competition", type=float, default=0.0,
                     help="share of cross-exchange gaps other arbitrageurs close per second (0 to 1)")
     args = ap.parse_args()
 
     fee = Decimal(str(args.fee_bps)) / 10_000 if args.fee_bps is not None else None
     step = args.step_ms or (100 if args.latency_ms else 1000)
+    maker = Decimal(str(args.maker_fee_bps)) / 10_000 if args.maker_fee_bps is not None else None
     res = run_backtest(args.seconds, args.seed, fee, latency_ms=args.latency_ms, step_ms=step,
-                       competition=args.competition)
+                       competition=args.competition, replay=args.replay, market_making=args.market_making,
+                       maker_fee=maker)
     save(res)
-    print(f"Backtest: {args.seconds}s simulated, seed {args.seed}")
+    print(f"Backtest on {'recorded data ' + args.replay if args.replay else f'{args.seconds}s simulated, seed {args.seed}'}")
     for k, v in res.summary.items():
         print(f"  {k:28s} {v:,.4f}" if isinstance(v, float) else f"  {k:28s} {v}")
     print(f"Saved trades and equity curve to {OUT_DIR}/")

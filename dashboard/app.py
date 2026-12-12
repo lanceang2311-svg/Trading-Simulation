@@ -24,9 +24,17 @@ from analytics.backtest import fee_sensitivity, latency_sensitivity, run_backtes
 
 st.set_page_config(page_title="Multi-venue trading simulator", layout="wide")
 st.title("Multi-venue crypto trading simulator")
-st.caption("Warwick FinTech Society · simulated market, illustrative parameters · not live returns")
+st.caption("Warwick FinTech Society · simulated or recorded market data · paper trading, not live returns")
+
+DEFAULT_DB = "data/recorded/market.db"
 
 with st.sidebar:
+    st.header("Market data")
+    source = st.radio("Run on", ["Simulated market", "Recorded data"], index=0,
+                      help="Record real data with: python -m data.recorder")
+    db_path = st.text_input("Recording file", DEFAULT_DB) if source == "Recorded data" else None
+    if db_path and not os.path.exists(db_path):
+        st.warning("File not found. Record some data first: python -m data.recorder --minutes 60")
     st.header("Simulation settings")
     minutes = st.slider("Simulated minutes", 5, 120, 60, step=5)
     seed = st.number_input("Random seed", value=42, step=1)
@@ -50,16 +58,24 @@ COMPETITION = {"none": 0.0, "moderate": 0.99, "strong": 0.9999}
 
 @st.cache_data(show_spinner="Running simulation...")
 def simulate(minutes: int, seed: int, fee_bps: int, shocks_per_hour: int, latency_ms: int, competition: float,
-             mm_on: bool, maker_bps: float, informed: float):
+             mm_on: bool, maker_bps: float, informed: float, db_path, db_mtime):
     jump = shocks_per_hour / 3600 if shocks_per_hour else 0.0
     step = 100 if (latency_ms or competition) else 1000   # finer market clock when delays matter
     return run_backtest(minutes * 60, int(seed), Decimal(fee_bps) / 10_000, jump_prob_per_sec=jump,
                         latency_ms=latency_ms, step_ms=step, competition=competition, market_making=mm_on,
-                        maker_fee=Decimal(str(maker_bps)) / 10_000 if mm_on else None, informed_flow=informed)
+                        maker_fee=Decimal(str(maker_bps)) / 10_000 if mm_on else None, informed_flow=informed,
+                        replay=db_path)
 
 
+use_db = db_path if db_path and os.path.exists(db_path) else None
+if source == "Recorded data" and use_db is None:
+    st.stop()
 res = simulate(minutes, seed, fee_bps, shocks_per_hour, latency_ms, COMPETITION[competition],
-               mm_on, maker_bps, 0.5 if informed == "some" else 0.0)
+               mm_on, maker_bps, 0.5 if informed == "some" else 0.0, use_db,
+               os.path.getmtime(use_db) if use_db else None)
+if use_db:
+    st.info(f"Running on recorded data from {use_db} ({res.seconds / 3600:.1f} hours). "
+            "Simulated-market settings (minutes, seed, shocks, competition, informed traders) are ignored.")
 s = res.summary
 times = [datetime.fromtimestamp(t / 1000, tz=timezone.utc) for t in res.times]
 
