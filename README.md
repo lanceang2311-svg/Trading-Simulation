@@ -19,6 +19,7 @@ pytest                                         # all tests should pass
 streamlit run dashboard/app.py                 # the dashboard (opens in your browser)
 python -m analytics.backtest --sensitivity     # 1 simulated hour + fee sensitivity
 python -m analytics.backtest --latency --competition 0.99   # profit vs order delay
+python -m analytics.backtest --compare         # market making vs arbitrage, maker fees
 python -m strategy.arbitrage                   # worked arbitrage example
 python -m strategy.live_runner --source sim --trade    # live loop on the simulated market
 python -m strategy.live_runner --trade         # paper-trade on LIVE prices (needs internet)
@@ -44,7 +45,7 @@ python -m data.feeds                           # check the live exchange connect
 | `core/` | Shared data formats (`models.py`, Will's contract) and settings (`config.py`) | Lance |
 | `data/` | Live exchange feed (`feeds.py`) and simulated market (`simulated.py`) | Kirsten, Matthew |
 | `execution/` | Execution engine: orders, fills, fees, balances, events | Will |
-| `strategy/` | Arbitrage detector, arbitrage trader, live runner | Lance |
+| `strategy/` | Arbitrage detector, arbitrage trader, market maker, live runner | Lance |
 | `analytics/` | P&L, drawdown, Sharpe, slippage; end-to-end backtest | Aarth |
 | `dashboard/` | Streamlit app | Kirsten, Matthew |
 | `tests/` | pytest tests, one file per component | everyone |

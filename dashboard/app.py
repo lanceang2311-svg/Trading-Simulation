@@ -36,6 +36,12 @@ with st.sidebar:
                                   help="Time between sending an order and it reaching the exchange.")
     competition = st.select_slider("Competing arbitrageurs", options=["none", "moderate", "strong"], value="none",
                                    help="Other firms closing cross-exchange gaps. 'none' flatters slow strategies.")
+    st.header("Market making")
+    mm_on = st.checkbox("Run the market maker too (on Kraken)", value=False)
+    maker_bps = st.select_slider("Maker fee (bps)", options=[0, 0.5, 1, 2, 5, 10], value=0)
+    informed = st.select_slider("Informed traders", options=["none", "some"], value="some",
+                                help="Traders who hit quotes just before the price moves (adverse selection).")
+    st.header("Extra studies")
     run_sens = st.checkbox("Also run fee sensitivity", value=False)
     run_lat = st.checkbox("Also run latency sensitivity", value=False)
 
@@ -43,19 +49,22 @@ COMPETITION = {"none": 0.0, "moderate": 0.99, "strong": 0.9999}
 
 
 @st.cache_data(show_spinner="Running simulation...")
-def simulate(minutes: int, seed: int, fee_bps: int, shocks_per_hour: int, latency_ms: int, competition: float):
+def simulate(minutes: int, seed: int, fee_bps: int, shocks_per_hour: int, latency_ms: int, competition: float,
+             mm_on: bool, maker_bps: float, informed: float):
     jump = shocks_per_hour / 3600 if shocks_per_hour else 0.0
     step = 100 if (latency_ms or competition) else 1000   # finer market clock when delays matter
     return run_backtest(minutes * 60, int(seed), Decimal(fee_bps) / 10_000, jump_prob_per_sec=jump,
-                        latency_ms=latency_ms, step_ms=step, competition=competition)
+                        latency_ms=latency_ms, step_ms=step, competition=competition, market_making=mm_on,
+                        maker_fee=Decimal(str(maker_bps)) / 10_000 if mm_on else None, informed_flow=informed)
 
 
-res = simulate(minutes, seed, fee_bps, shocks_per_hour, latency_ms, COMPETITION[competition])
+res = simulate(minutes, seed, fee_bps, shocks_per_hour, latency_ms, COMPETITION[competition],
+               mm_on, maker_bps, 0.5 if informed == "some" else 0.0)
 s = res.summary
 times = [datetime.fromtimestamp(t / 1000, tz=timezone.utc) for t in res.times]
 
 c1, c2, c3, c4, c5 = st.columns(5)
-c1.metric("Strategy P&L (USDT)", f"{s['strategy_pnl_usdt']:,.2f}")
+c1.metric("Arbitrage P&L (USDT)", f"{s['strategy_pnl_usdt']:,.2f}")
 c2.metric("Arbitrage trades", s["arb_trades"])
 c3.metric("Fees paid (USDT)", f"{s['fees_paid_usdt']:,.2f}")
 c4.metric("Seconds with opportunity", f"{s['seconds_with_opportunity']:,}")
@@ -73,7 +82,7 @@ st.caption("Dotted lines mark simulated price shocks. Slower exchanges lag behin
 
 left, right = st.columns(2)
 with left:
-    st.subheader("Strategy P&L over time")
+    st.subheader("Arbitrage P&L over time")
     fig2 = go.Figure(go.Scatter(x=times, y=res.strategy_pnl, mode="lines", name="P&L"))
     fig2.update_layout(height=320, yaxis_title="USDT", margin=dict(t=10, b=10))
     st.plotly_chart(fig2, width="stretch")
@@ -89,6 +98,28 @@ with right:
     fig3.update_layout(height=320, yaxis_title="basis points", margin=dict(t=10, b=10))
     st.plotly_chart(fig3, width="stretch")
     st.caption("Mid-to-mid gap. A trade only pays when the gap beats fees on both legs plus the bid-ask spread.")
+
+if mm_on:
+    st.subheader("Market maker on Kraken")
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Market-making P&L (USDT)", f"{s['mm_pnl_usdt']:,.2f}")
+    m2.metric("P&L before fees (USDT)", f"{s['mm_pnl_before_fees_usdt']:,.2f}")
+    m3.metric("Maker fees (USDT)", f"{s['mm_fees_usdt']:,.2f}")
+    m4.metric("Fills", f"{s['mm_fills']:,}")
+    m5.metric("Largest inventory (BTC)", f"{s['mm_max_abs_inventory_btc']:.3f}")
+    mleft, mright = st.columns(2)
+    with mleft:
+        fig4 = go.Figure()
+        fig4.add_trace(go.Scatter(x=times, y=res.mm_pnl, mode="lines", name="market making"))
+        fig4.add_trace(go.Scatter(x=times, y=res.strategy_pnl, mode="lines", name="arbitrage"))
+        fig4.update_layout(height=320, yaxis_title="USDT", margin=dict(t=10, b=10), legend=dict(orientation="h"))
+        st.plotly_chart(fig4, width="stretch")
+        st.caption("Both strategies on the same simulated market, each with its own money.")
+    with mright:
+        fig5 = go.Figure(go.Scatter(x=times, y=res.mm_inventory, mode="lines", name="inventory"))
+        fig5.update_layout(height=320, yaxis_title="BTC", margin=dict(t=10, b=10))
+        st.plotly_chart(fig5, width="stretch")
+        st.caption("Coins held above or below the starting amount. Skewed quotes pull it back towards zero.")
 
 st.subheader("Arbitrage trades")
 if res.trades:
@@ -120,6 +151,8 @@ with st.expander("Assumptions and limitations"):
 - Order delay and competing arbitrageurs are simple models. With no competitors, gaps keep widening for about a
   second after a shock, so small delays can look profitable: that is a simulator artifact, not a real effect.
 - Our orders don't move prices on later snapshots; passive fills use an estimated queue position.
+- The market maker's quotes fill only from simulated public trades; "informed traders" is a simple model of
+  adverse selection, not calibrated to real order flow.
 - Each exchange holds its own balances and coins are never transferred between exchanges, so inventory
   drifts and limits later trades.
 """)

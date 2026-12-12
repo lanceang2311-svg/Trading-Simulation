@@ -15,6 +15,9 @@ How it works (all parameters are illustrative, NOT calibrated to real markets):
 - Optional competing arbitrageurs (competition > 0) pull the exchanges' prices towards
   each other every second, as real arbitrage firms do. Without them, gaps after a shock
   keep widening until the slow exchanges catch up, which flatters slow strategies.
+- Optional informed order flow (informed_flow > 0): when an exchange's price lags the fair
+  price, more trades hit it in the direction the price is about to move. This is the
+  adverse selection market makers face. It changes only which side trades print on.
 - Each venue shows 10 price levels a side and prints a few random public trades
   per second at its best bid/ask, with a known aggressor side.
 
@@ -62,6 +65,7 @@ class SimulatedMarket:
     levels: int = 10
     step_ms: int = 1000                     # time between book updates; use 100 to study latency
     competition: float = 0.0                # share of cross-exchange gaps other arbitrageurs close per second
+    informed_flow: float = 0.0              # 0 = trade sides are coin flips; 1 = strongly lean towards fair value
     start_ms: int = 1_767_225_600_000       # 2026-01-01 00:00 UTC
     profiles: Dict[str, VenueProfile] = field(default_factory=lambda: dict(DEFAULT_PROFILES))
 
@@ -129,7 +133,11 @@ class SimulatedMarket:
             n = self._poisson(prof.trades_per_sec * self.dt)
             for _ in range(n):
                 self._trade_n += 1
-                aggressor = Side.BUY if self.rng.random() < 0.5 else Side.SELL
+                p_buy = 0.5
+                if self.informed_flow > 0:
+                    lag_bps = (self.fair - m) / m * 10_000          # positive: this venue is too cheap
+                    p_buy = 0.5 + 0.5 * self.informed_flow * math.tanh(lag_bps / 2)
+                aggressor = Side.BUY if self.rng.random() < p_buy else Side.SELL
                 px = book.best_ask if aggressor is Side.BUY else book.best_bid
                 events.append(Trade(v, self.trading_pair, f"{v}-{self._trade_n}", px,
                                     self._qty(self.rng.expovariate(1 / 0.05)), now, aggressor))

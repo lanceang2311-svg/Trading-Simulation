@@ -2,7 +2,8 @@
 
 **Date:** 12 December 2026 · **Data:** simulated market (`data/simulated.py`), not live exchanges
 **Reproduce:** `python -m analytics.backtest --sensitivity` (fees) and
-`python -m analytics.backtest --latency --competition 0.99` (delays); seed 42, 1 simulated hour
+`python -m analytics.backtest --latency --competition 0.99` (delays) and
+`python -m analytics.backtest --compare` (market making); seed 42, 1 simulated hour
 
 These are first results from the full pipeline: simulated exchanges → arbitrage trader →
 execution engine (Will's contract) → analytics. The market parameters are illustrative, so
@@ -19,6 +20,11 @@ trades.
 **Order delays matter.** Once the simulator includes competing arbitrage firms, profit falls
 as our orders take longer to arrive, and **turns into a loss at a one-second delay**. Without
 competitors, the simulator wrongly makes small delays look profitable (explained below).
+
+**Market making needs very low fees.** A simple market maker on Kraken earned about
+0.013% on everything it traded before fees. A maker fee of just 0.01% (1 bp) wiped that out
+once informed traders were present. It made less than arbitrage on the same market even with
+zero fees.
 
 ## Fee sensitivity (seed 42, one simulated hour, four price shocks)
 
@@ -91,11 +97,48 @@ for about 0.8 seconds. A trader with no delay jumps in at the first small gap an
 money; a delayed trader happens to arrive when the gap is bigger. Real markets don't behave
 like this, so latency results should always be run with competitors switched on.
 
+## Market making vs arbitrage (seed 42, one simulated hour)
+
+The market maker (`strategy/market_maker.py`) keeps a 0.02 BTC buy order just below and a sell
+order just above the average price across all three exchanges, on Kraken only. It lowers both
+quotes when holding extra coins, and stops buying past 0.3 BTC of extra inventory. Its orders
+fill only when simulated public trades reach its price.
+
+"Informed traders" means simulated trades lean towards where the price is heading when Kraken
+lags the other exchanges (0 = coin flips, 0.5 = strong lean). That is the main risk real market
+makers face: being traded against just before the price moves.
+
+| Informed traders | Maker fee | Fills | P&L before fees (USDT) | Fees (USDT) | P&L (USDT) |
+| --- | --- | --- | --- | --- | --- |
+| none | 0 bps | 2,531 | 457.59 | 0.00 | 457.59 |
+| none | 1 bp | 2,531 | 457.59 | 349.72 | 107.87 |
+| none | 2 bps | 2,531 | 457.59 | 699.45 | -241.86 |
+| none | 10 bps | 2,531 | 457.59 | 3,497.24 | -3,039.65 |
+| some (0.5) | 0 bps | 2,241 | 152.83 | 0.00 | 152.83 |
+| some (0.5) | 0.5 bp | 2,241 | 152.83 | 155.73 | -2.90 |
+| some (0.5) | 1 bp | 2,241 | 152.83 | 311.45 | -158.62 |
+| some (0.5) | 10 bps | 2,241 | 152.83 | 3,114.52 | -2,961.69 |
+
+On the same market, arbitrage made 890.38 USDT at 10 bps taker fees.
+
+What this shows:
+
+- **The edge is tiny.** About 3.5 million USDT of trading earned 457.59 USDT before fees,
+  roughly 1.3 bps (0.013%) per dollar traded. Any maker fee above that edge makes the strategy
+  lose money, which is why real market makers depend on high-volume fee tiers or rebates.
+- **Informed traders cut the edge by two thirds** (457.59 to 152.83 USDT at zero fees), even
+  though the market maker already prices off all three exchanges to avoid stale quotes.
+- **Inventory stayed small** (at most 0.16 BTC), so the skewing rule kept risk under control.
+- **Other markets agree.** With 1 bp maker fees, seeds 1 and 4 lost 97 to 248 USDT, with or
+  without informed traders.
+
 ## Checks passed
 
 - **Accounting reconciles.** In every run, P&L measured from trades equals the change in total
   portfolio value (excluding price moves on the coins held at the start) to within 0.000001 USDT.
 - **Expected equals realised at zero delay**, to the cent, in every setting tested.
+- **Market making P&L before fees is identical at every fee level** (same fills), and P&L equals
+  P&L before fees minus fees paid, to within 0.000001 USDT.
 - **No leg risk occurred at zero delay**, because orders fill against the book they saw. With
   delays of a second or more and no competitors, one trade in an hour had a leg fail and was
   unwound.
@@ -120,4 +163,5 @@ out, not evidence of a great strategy:
 
 - Run the same analysis on recorded live order books (needs the data feed, playbook step 2.4).
 - Check the competition settings against real data: how fast do real gaps close after a move?
+- Tune the market maker (quote width, size, skew) and test it with order delays.
 - Measure how much inventory drift limits trading, and test a rebalancing rule.

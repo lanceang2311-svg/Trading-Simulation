@@ -14,6 +14,7 @@ survive fees? Uses exactly the same engine and strategy code as live trading.
     python -m analytics.backtest --seconds 7200 --seed 7
     python -m analytics.backtest --sensitivity    # rerun at several fee levels
     python -m analytics.backtest --latency        # rerun at several order delays
+    python -m analytics.backtest --compare        # market making vs arbitrage, maker-fee study
 
 Results are written to data/recorded/.
 """
@@ -33,6 +34,7 @@ from data.simulated import SimulatedMarket
 from execution.engine import ExecutionEngine
 from analytics.metrics import fill_summary, max_drawdown, portfolio_value, sharpe_ratio, slippage_bps
 from strategy.arb_trader import ArbTrader
+from strategy.market_maker import MarketMaker
 from strategy.arbitrage import find_opportunities
 
 OUT_DIR = "data/recorded"
@@ -51,25 +53,33 @@ class BacktestResult:
     seconds_with_opportunity: int = 0
     trades: list = field(default_factory=list)
     jumps: list = field(default_factory=list)
+    mm_pnl: List[float] = field(default_factory=list)          # market maker P&L, same basis
+    mm_inventory: List[float] = field(default_factory=list)
     summary: Dict[str, float] = field(default_factory=dict)
 
 
-def _venues(taker_fee: Optional[Decimal], latency_ms: int) -> dict:
+def _venues(taker_fee: Optional[Decimal], latency_ms: int, maker_fee: Optional[Decimal] = None) -> dict:
     out = {}
     for k, v in config.VENUES.items():
         if taker_fee is not None:
             v = replace(v, taker_fee=taker_fee, maker_fee=min(v.maker_fee, taker_fee))
+        if maker_fee is not None:
+            v = replace(v, maker_fee=maker_fee)
         out[k] = replace(v, latency_ms=latency_ms)
     return out
 
 
 def run_backtest(seconds: int = 3600, seed: int = 42, taker_fee: Optional[Decimal] = None,
                  jump_prob_per_sec: float = 1 / 900, record_every: int = 5,
-                 latency_ms: int = 0, step_ms: int = 1000, competition: float = 0.0) -> BacktestResult:
+                 latency_ms: int = 0, step_ms: int = 1000, competition: float = 0.0,
+                 arbitrage: bool = True, market_making: bool = False, maker_fee: Optional[Decimal] = None,
+                 informed_flow: float = 0.0, mm_params: Optional[dict] = None) -> BacktestResult:
     """record_every is in simulated seconds. latency_ms delays every order on every
-    exchange; use step_ms=100 (or less) so delays under a second can matter."""
-    venues = _venues(taker_fee, latency_ms)
-    market = SimulatedMarket(seed=seed, jump_prob_per_sec=jump_prob_per_sec, step_ms=step_ms, competition=competition)
+    exchange; use step_ms=100 (or less) so delays under a second can matter.
+    arbitrage / market_making switch each strategy on (separate portfolios)."""
+    venues = _venues(taker_fee, latency_ms, maker_fee)
+    market = SimulatedMarket(seed=seed, jump_prob_per_sec=jump_prob_per_sec, step_ms=step_ms,
+                             competition=competition, informed_flow=informed_flow)
     pair = market.trading_pair
     base, quote = split_pair(pair)
     engine = ExecutionEngine(venues=venues, run_id=f"bt{seed}")
@@ -79,6 +89,13 @@ def run_backtest(seconds: int = 3600, seed: int = 42, taker_fee: Optional[Decima
         engine.deposit(pid, v, base, config.STARTING_BASE_PER_VENUE[base])
     fees = {k: v.taker_fee for k, v in venues.items()}
     trader = ArbTrader(engine, portfolio_id=pid, fees=fees)
+    mm = None
+    if market_making:
+        mm = MarketMaker(engine, trading_pair=pair, **(mm_params or {}))
+        engine.deposit(mm.portfolio_id, mm.exchange, quote, config.STARTING_QUOTE_PER_VENUE)
+        engine.deposit(mm.portfolio_id, mm.exchange, base, config.STARTING_BASE_PER_VENUE[base])
+        mm_base0 = config.STARTING_BASE_PER_VENUE[base]
+        mm_eq0 = None
 
     res = BacktestResult(seconds, seed, taker_fee, mids={v: [] for v in venues})
     books: Dict[str, OrderBook] = {}
@@ -94,10 +111,18 @@ def run_backtest(seconds: int = 3600, seed: int = 42, taker_fee: Optional[Decima
             engine.on_market_event(ev)
             if isinstance(ev, OrderBook):
                 books[ev.exchange] = ev
-        seen = find_opportunities(books.values(), fees=fees, min_bps=ZERO)
-        res.opportunities_seen += len(seen)
-        steps_with_opp += bool(seen)
-        trader.on_books(list(books.values()))
+        if ref0 is None and len(books) == len(venues):   # baseline before any strategy acts
+            ref0 = sum(b.mid for b in books.values()) / len(books)
+            equity0 = portfolio_value(engine.get_portfolio(pid), {base: ref0}, quote)
+            if mm is not None:
+                mm_eq0 = portfolio_value(engine.get_portfolio(mm.portfolio_id), {base: ref0}, quote)
+        if arbitrage:
+            seen = find_opportunities(books.values(), fees=fees, min_bps=ZERO)
+            res.opportunities_seen += len(seen)
+            steps_with_opp += bool(seen)
+            trader.on_books(list(books.values()))
+        if mm is not None:
+            mm.on_books(list(books.values()))
         if i == total_steps:   # let the last in-flight orders arrive
             engine.advance_to(engine.now + latency_ms + 1)
             trader.poll()
@@ -105,13 +130,15 @@ def run_backtest(seconds: int = 3600, seed: int = 42, taker_fee: Optional[Decima
         if i % steps_per_record == 0 or i == total_steps:
             ref = sum(b.mid for b in books.values()) / len(books)
             eq = portfolio_value(engine.get_portfolio(pid), {base: ref}, quote)
-            if ref0 is None:
-                ref0, equity0 = ref, eq
             res.times.append(engine.now)
             for v, b in books.items():
                 res.mids[v].append(float(b.mid))
             res.equity.append(float(eq))
             res.strategy_pnl.append(float(eq - equity0 - start_base * (ref - ref0)))
+            if mm is not None:
+                mm_eq = portfolio_value(engine.get_portfolio(mm.portfolio_id), {base: ref}, quote)
+                res.mm_pnl.append(float(mm_eq - mm_eq0 - mm_base0 * (ref - ref0)))
+                res.mm_inventory.append(float(mm.inventory()))
 
     res.seconds_with_opportunity = round(steps_with_opp * step_ms / 1000)
     res.trades = trader.records
@@ -142,7 +169,41 @@ def run_backtest(seconds: int = 3600, seed: int = 42, taker_fee: Optional[Decima
         "price_shocks": len(market.jumps),
         "halted_by_loss_stop": trader.halted,
     }
+    if mm is not None:
+        mm_fills = [f for f in engine.fills if f.portfolio_id == mm.portfolio_id]
+        mfs = fill_summary(mm_fills)
+        res.summary.update({
+            "maker_fee_bps": float(venues[mm.exchange].maker_fee * 10_000),
+            "informed_flow": informed_flow,
+            "mm_pnl_usdt": res.mm_pnl[-1] if res.mm_pnl else 0.0,
+            "mm_fills": len(mm_fills),
+            "mm_maker_fills": sum(1 for f in mm_fills if f.is_maker),
+            "mm_volume_usdt": float(mfs["notional_traded"]),
+            "mm_fees_usdt": float(mfs["fees_paid"]),
+            "mm_pnl_before_fees_usdt": (res.mm_pnl[-1] if res.mm_pnl else 0.0) + float(mfs["fees_paid"]),
+            "mm_final_inventory_btc": float(mm.inventory()),
+            "mm_max_abs_inventory_btc": float(mm.max_abs_inventory),
+            "mm_max_drawdown_usdt": max_drawdown(res.mm_pnl),
+            "mm_quotes_sent": mm.quotes_sent,
+        })
     return res
+
+
+def compare_strategies(seconds: int = 3600, seed: int = 42, maker_fees_bps=(0, 0.5, 1, 2, 5, 10),
+                       informed_flow: float = 0.5, step_ms: int = 1000) -> List[Dict[str, float]]:
+    """Market making at several maker fees, on the same market, with and without informed flow."""
+    rows = []
+    for informed in (0.0, informed_flow):
+        for bps in maker_fees_bps:
+            s = run_backtest(seconds, seed, arbitrage=False, market_making=True, step_ms=step_ms,
+                             maker_fee=Decimal(str(bps)) / 10_000, informed_flow=informed).summary
+            rows.append({"informed_flow": informed, "maker_fee_bps": bps, "mm_fills": s["mm_fills"],
+                         "mm_volume_usdt": round(s["mm_volume_usdt"], 2),
+                         "mm_pnl_before_fees_usdt": round(s["mm_pnl_before_fees_usdt"], 2),
+                         "mm_fees_usdt": round(s["mm_fees_usdt"], 2), "mm_pnl_usdt": round(s["mm_pnl_usdt"], 2),
+                         "mm_max_abs_inventory_btc": s["mm_max_abs_inventory_btc"],
+                         "mm_max_drawdown_usdt": round(s["mm_max_drawdown_usdt"], 2)})
+    return rows
 
 
 def fee_sensitivity(seconds: int = 3600, seed: int = 42, fees_bps=(0, 2, 5, 10, 20)) -> List[Dict[str, float]]:
@@ -195,6 +256,7 @@ def main() -> None:
     ap.add_argument("--step-ms", type=int, default=None, help="market update interval (default 1000, or 100 with latency)")
     ap.add_argument("--sensitivity", action="store_true", help="rerun at 0, 2, 5, 10, 20 bps fees")
     ap.add_argument("--latency", action="store_true", help="rerun at 0, 100, 250, 500, 1000, 2000 ms delays")
+    ap.add_argument("--compare", action="store_true", help="market making vs arbitrage, at several maker fees")
     ap.add_argument("--competition", type=float, default=0.0,
                     help="share of cross-exchange gaps other arbitrageurs close per second (0 to 1)")
     args = ap.parse_args()
@@ -235,6 +297,20 @@ def main() -> None:
         for r in rows:
             print(f"  {r['latency_ms']:>8} {r['arb_trades']:>7} {r['expected_net_usdt']:>10,.2f} "
                   f"{r['realised_pnl_usdt']:>10,.2f} {r['latency_cost_usdt']:>14,.2f} {r['trades_with_leg_risk']:>9}")
+
+
+    if args.compare:
+        rows = compare_strategies(args.seconds, args.seed)
+        os.makedirs(OUT_DIR, exist_ok=True)
+        with open(os.path.join(OUT_DIR, "market_making.csv"), "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+        print(f"\nMarket making on kraken (arbitrage on the same market made {res.summary['realised_pnl_usdt']:,.2f} USDT):")
+        print(f"  {'informed':>8} {'maker bps':>9} {'fills':>6} {'before fees':>12} {'fees':>9} {'P&L':>9} {'max |inv|':>9}")
+        for r in rows:
+            print(f"  {r['informed_flow']:>8} {r['maker_fee_bps']:>9} {r['mm_fills']:>6} {r['mm_pnl_before_fees_usdt']:>12,.2f} "
+                  f"{r['mm_fees_usdt']:>9,.2f} {r['mm_pnl_usdt']:>9,.2f} {r['mm_max_abs_inventory_btc']:>9.3f}")
 
 
 if __name__ == "__main__":
