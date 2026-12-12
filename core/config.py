@@ -2,30 +2,47 @@
 Project-wide settings. Change values here, never hard-code them elsewhere.
 """
 
-VENUES = ["binance", "coinbase", "kraken"]
-SYMBOLS = ["BTC/USDT", "ETH/USDT"]
+from dataclasses import dataclass
+from decimal import Decimal as D
 
-# Taker fee per venue, as a fraction (0.001 = 0.1%).
-# PLACEHOLDERS: Kirsten + Matthew confirm current public taker fees in week 1
-# (docs/exchange_notes.md) and update these numbers.
-TAKER_FEES = {
-    "binance": 0.001,
-    "coinbase": 0.001,
-    "kraken": 0.001,
+
+@dataclass(frozen=True)
+class VenueConfig:
+    """Per-exchange rules the execution engine enforces (Will's contract, section 2)."""
+
+    taker_fee: D
+    maker_fee: D
+    tick_size: D          # price precision
+    qty_step: D           # quantity precision
+    min_qty: D            # minimum order size
+    max_book_age_ms: int  # books older than this are stale
+    latency_ms: int = 0   # simulated delay between sending an order and it reaching the exchange
+
+
+# PLACEHOLDERS: Kirsten + Matthew confirm current public fees and precision
+# for each exchange (docs/exchange_notes.md) and update these numbers.
+VENUES = {
+    "binance": VenueConfig(D("0.001"), D("0.001"), D("0.01"), D("0.00001"), D("0.00001"), 5_000),
+    "coinbase": VenueConfig(D("0.001"), D("0.001"), D("0.01"), D("0.00001"), D("0.00001"), 5_000),
+    "kraken": VenueConfig(D("0.001"), D("0.001"), D("0.1"), D("0.00001"), D("0.0001"), 5_000),
 }
 
-# Ignore order books older than this when looking for arbitrage.
-MAX_BOOK_AGE_MS = 5_000
+SYMBOLS = ["BTC/USDT", "ETH/USDT"]
 
-# Simulated starting capital per user, in USDT, split across venues.
-STARTING_CAPITAL_USDT = 100_000
 
-# Minimum net profit (basis points of money spent) worth acting on.
-MIN_ARB_BPS = 1.0
+def taker_fees() -> dict:
+    return {name: v.taker_fee for name, v in VENUES.items()}
 
-# How often the live runner polls the exchanges, in seconds.
-# Kraken's public API stays within limits at about 1 call per second.
-POLL_SECONDS = 5
 
-# Where the live runner logs opportunities.
+# Simulated starting capital per portfolio, per exchange.
+STARTING_QUOTE_PER_VENUE = D("50000")   # USDT on each exchange
+STARTING_BASE_PER_VENUE = {"BTC": D("0.5"), "ETH": D("10")}
+
+# Arbitrage settings
+MIN_ARB_BPS = D("1")              # minimum net profit, basis points of money spent
+MAX_ARB_QTY = {"BTC/USDT": D("0.25"), "ETH/USDT": D("5")}   # risk limit per trade
+DAILY_LOSS_STOP = D("1000")       # stop trading if realised loss exceeds this (USDT)
+
+# Live runner
+POLL_SECONDS = 5                  # Kraken's public API is safe at about 1 call/second
 OPPORTUNITIES_CSV = "data/recorded/opportunities.csv"

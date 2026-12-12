@@ -1,6 +1,6 @@
 # Simulated execution engine — interface contract
 
-**Author:** Will Yu · **Milestone:** 6 December 2026 · **Status:** proposed for team sign-off
+**Author:** Will Yu · **Milestone:** 6 December 2026 · **Status:** adopted 12 Dec 2026 (Lance); implemented in `execution/engine.py`
 (see [`interface_review.md`](interface_review.md) for review notes and open decisions)
 
 The engine accepts simulated spot orders for one exchange and trading pair at a time.
@@ -104,6 +104,6 @@ three decimal places.
 
 | Reviewer | Confirms for integration | Status |
 | --- | --- | --- |
-| Lance | Submission and cancellation calls, request IDs, independent execution outcomes for arbitrage legs and routed orders | Pending — see review |
+| Lance | Submission and cancellation calls, request IDs, independent execution outcomes for arbitrage legs and routed orders | Approved 12 Dec 2026 |
 | Kirsten and Matthew | Canonical venue/pair IDs, available pairs and depth, feed timestamps and validity, whether trade IDs and aggressor side are available | Pending |
 | Aarth | Fill and fee fields, portfolio snapshot and balance deltas, event cursor for analytics and replay | Pending |

@@ -2,6 +2,8 @@
 
 **Reviewer:** Lance · **Reviewing:** [`execution_interface.md`](execution_interface.md) (Will, 6 Dec 2026)
 
+> **Outcome (12 Dec 2026): adopted.** Lance approved Will's contract as the shared format, using Will's field names (`exchange`, `trading_pair`). `core/models.py`, the execution engine, the arbitrage strategy and all tests now follow it. Kirsten, Matthew and Aarth still need to confirm their sections.
+
 Will's contract is more complete than the formats in `core/models.py`, and it is the better
 design. The two disagree in several places, so one has to change before anyone builds against
 either. Recommendation: **adopt Will's contract as the shared format for orders, fills and
@@ -49,11 +51,11 @@ portfolio snapshots directly.
   and unwind or log any unhedged position. This needs no change to Will's contract.
 - **Cancellation and request IDs:** approved as written.
 
-## Decisions needed from the team
+## Decisions (status)
 
-1. Adopt Will's contract as the shared format (recommended), or keep `core/models.py` as is?
-2. Field names: `exchange`/`trading_pair` (Will) or `venue`/`symbol` (current repo)?
-3. Agree the phasing above, especially moving the event log after 22 Dec.
+1. ~~Adopt Will's contract as the shared format?~~ **Adopted 12 Dec.**
+2. ~~Field names?~~ **`exchange` / `trading_pair` (Will's).**
+3. Phasing: the whole contract, including the event log, is now implemented in a first version; Will owns refining it.
 4. Kirsten and Matthew: can each exchange give trade IDs and aggressor side? If not, passive
    limit fills need a different approximation.
 
