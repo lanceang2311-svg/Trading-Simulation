@@ -20,7 +20,7 @@ import streamlit as st
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from analytics.backtest import fee_sensitivity, run_backtest  # noqa: E402
+from analytics.backtest import fee_sensitivity, latency_sensitivity, run_backtest  # noqa: E402
 
 st.set_page_config(page_title="Multi-venue trading simulator", layout="wide")
 st.title("Multi-venue crypto trading simulator")
@@ -32,16 +32,25 @@ with st.sidebar:
     seed = st.number_input("Random seed", value=42, step=1)
     fee_bps = st.select_slider("Taker fee (bps)", options=[0, 1, 2, 5, 10, 15, 20, 30], value=10)
     shocks_per_hour = st.slider("Price shocks per hour", 0, 20, 4)
+    latency_ms = st.select_slider("Order delay (ms)", options=[0, 50, 100, 250, 500, 1000, 2000], value=0,
+                                  help="Time between sending an order and it reaching the exchange.")
+    competition = st.select_slider("Competing arbitrageurs", options=["none", "moderate", "strong"], value="none",
+                                   help="Other firms closing cross-exchange gaps. 'none' flatters slow strategies.")
     run_sens = st.checkbox("Also run fee sensitivity", value=False)
+    run_lat = st.checkbox("Also run latency sensitivity", value=False)
+
+COMPETITION = {"none": 0.0, "moderate": 0.99, "strong": 0.9999}
 
 
 @st.cache_data(show_spinner="Running simulation...")
-def simulate(minutes: int, seed: int, fee_bps: int, shocks_per_hour: int):
+def simulate(minutes: int, seed: int, fee_bps: int, shocks_per_hour: int, latency_ms: int, competition: float):
     jump = shocks_per_hour / 3600 if shocks_per_hour else 0.0
-    return run_backtest(minutes * 60, int(seed), Decimal(fee_bps) / 10_000, jump_prob_per_sec=jump)
+    step = 100 if (latency_ms or competition) else 1000   # finer market clock when delays matter
+    return run_backtest(minutes * 60, int(seed), Decimal(fee_bps) / 10_000, jump_prob_per_sec=jump,
+                        latency_ms=latency_ms, step_ms=step, competition=competition)
 
 
-res = simulate(minutes, seed, fee_bps, shocks_per_hour)
+res = simulate(minutes, seed, fee_bps, shocks_per_hour, latency_ms, COMPETITION[competition])
 s = res.summary
 times = [datetime.fromtimestamp(t / 1000, tz=timezone.utc) for t in res.times]
 
@@ -86,7 +95,8 @@ if res.trades:
     df = pd.DataFrame([{
         "time (UTC)": datetime.fromtimestamp(r.time_ms / 1000, tz=timezone.utc).strftime("%H:%M:%S"),
         "buy on": r.buy_exchange, "sell on": r.sell_exchange, "qty": float(r.planned_qty),
-        "expected net": round(float(r.expected_net), 2), "realised": round(float(r.realised), 2), "note": r.note,
+        "expected net": round(float(r.expected_net), 2), "realised": round(float(r.realised), 2),
+        "lost to delay": round(float(r.latency_cost), 2), "note": r.note,
     } for r in res.trades])
     st.dataframe(df, width="stretch", hide_index=True)
 else:
@@ -97,10 +107,18 @@ if run_sens:
     rows = fee_sensitivity(minutes * 60, int(seed))
     st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
+if run_lat:
+    st.subheader("Latency sensitivity (same simulated market, 100 ms updates)")
+    rows = latency_sensitivity(minutes * 60, int(seed), taker_fee=Decimal(fee_bps) / 10_000,
+                               competition=COMPETITION[competition])
+    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+    st.caption("'Lost to delay' = profit expected on the books we saw minus profit realised when orders arrived.")
+
 with st.expander("Assumptions and limitations"):
     st.markdown("""
 - The market is **simulated** with illustrative parameters; results are not calibrated to real exchanges.
-- Orders fill instantly with **no latency** and **no competing arbitrageurs**, so profits are an upper bound.
+- Order delay and competing arbitrageurs are simple models. With no competitors, gaps keep widening for about a
+  second after a shock, so small delays can look profitable: that is a simulator artifact, not a real effect.
 - Our orders don't move prices on later snapshots; passive fills use an estimated queue position.
 - Each exchange holds its own balances and coins are never transferred between exchanges, so inventory
   drifts and limits later trades.

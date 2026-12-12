@@ -18,6 +18,7 @@ pip install -r requirements.txt
 pytest                                         # all tests should pass
 streamlit run dashboard/app.py                 # the dashboard (opens in your browser)
 python -m analytics.backtest --sensitivity     # 1 simulated hour + fee sensitivity
+python -m analytics.backtest --latency --competition 0.99   # profit vs order delay
 python -m strategy.arbitrage                   # worked arbitrage example
 python -m strategy.live_runner --source sim --trade    # live loop on the simulated market
 python -m strategy.live_runner --trade         # paper-trade on LIVE prices (needs internet)
@@ -58,6 +59,6 @@ python -m data.feeds                           # check the live exchange connect
 
 ## Limitations
 
-Simulated profits are estimates, not achievable live returns: no latency yet, no competing
-traders, our orders don't move the real market, passive fills use an estimated queue
+Simulated profits are estimates, not achievable live returns: latency and competing
+traders are simple models, our orders don't move the real market, passive fills use an estimated queue
 position, and the simulated market's parameters are illustrative. See `docs/results.md`.

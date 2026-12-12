@@ -18,6 +18,10 @@ Key behaviours
 - Exact Decimal arithmetic throughout.
 - Every step appends ExecutionEvents with an increasing sequence number.
 
+- Latency: send_order() holds an order "in flight" for the venue's latency_ms, then
+  processes it against the book as it stands when the order ARRIVES, not when it was
+  sent. submit_order() processes immediately (no latency).
+
 Simulation time is the receive time of the latest market event, unless a clock function
 is supplied (the live runner uses wall-clock time).
 """
@@ -25,6 +29,8 @@ is supplied (the live runner uses wall-clock time).
 from __future__ import annotations
 
 import copy
+import heapq
+import itertools
 import uuid
 from collections import defaultdict
 from decimal import Decimal
@@ -62,6 +68,8 @@ class ExecutionEngine:
         self._consumed: Dict[tuple, Decimal] = defaultdict(lambda: ZERO)  # (ex, pair, version, side, price)
         self._seen_trades: set = set()
         self._n_fills = 0
+        self._inflight: list = []                     # heap of (arrival_ms, tiebreak, OrderRequest)
+        self._tiebreak = itertools.count()
 
     # ------------------------------------------------------------------ time and events
 
@@ -106,7 +114,11 @@ class ExecutionEngine:
     # ------------------------------------------------------------------ market data
 
     def on_market_event(self, event) -> None:
-        """Accept a normalized OrderBook snapshot or a public Trade."""
+        """Accept a normalized OrderBook snapshot or a public Trade.
+
+        Orders still in flight that arrive BEFORE this event are processed first, against
+        the market as it stood at their arrival time."""
+        self._process_due(event.receive_ms, inclusive=False)
         if isinstance(event, OrderBook):
             self.books[(event.exchange, event.trading_pair)] = event
             self._advance(event.receive_ms)
@@ -115,6 +127,39 @@ class ExecutionEngine:
             self._passive_fills(event)
         else:
             raise TypeError(f"unknown market event {type(event).__name__}")
+
+    # ------------------------------------------------------------------ latency
+
+    def send_order(self, req: OrderRequest) -> None:
+        """Send an order with the venue's simulated latency.
+
+        With zero latency it is processed at once. Otherwise it is processed when simulation
+        time passes its arrival time; look it up afterwards with find_order()."""
+        venue = self.venues.get(req.exchange)
+        latency = venue.latency_ms if venue is not None else 0
+        if latency <= 0:
+            self.submit_order(req)
+        else:
+            heapq.heappush(self._inflight, (self.now + latency, next(self._tiebreak), req))
+
+    def in_flight(self) -> int:
+        return len(self._inflight)
+
+    def advance_to(self, t: int) -> None:
+        """Move simulation time forward to t, processing every order that arrives by then."""
+        self._process_due(t, inclusive=True)
+        self._advance(t)
+
+    def _process_due(self, until_ms: int, inclusive: bool) -> None:
+        while self._inflight and (self._inflight[0][0] < until_ms or (inclusive and self._inflight[0][0] <= until_ms)):
+            arrival, _, req = heapq.heappop(self._inflight)
+            self._advance(arrival)
+            self.submit_order(req)
+
+    def find_order(self, portfolio_id: str, client_order_id: str) -> Optional[Order]:
+        """Look up an order by the caller's client_order_id. None while still in flight."""
+        oid = self._by_client.get((portfolio_id, client_order_id))
+        return copy.copy(self.orders[oid]) if oid else None
 
     def _advance(self, t: int) -> None:
         if self._sim_time is None or t > self._sim_time:

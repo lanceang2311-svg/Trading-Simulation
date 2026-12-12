@@ -16,6 +16,7 @@ class VenueConfig:
     qty_step: D           # quantity precision
     min_qty: D            # minimum order size
     max_book_age_ms: int  # books older than this are stale
+    latency_ms: int = 0   # simulated delay between sending an order and it reaching the exchange
 
 
 # PLACEHOLDERS: Kirsten + Matthew confirm current public fees and precision
