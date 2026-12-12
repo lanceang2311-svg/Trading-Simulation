@@ -7,21 +7,24 @@ five incompatible designs. Follow these steps so the pieces fit.
 ## Before you ask the AI for code
 
 Paste this at the start of every new chat, followed by the full contents of
-`core/models.py` and `core/config.py`:
+`core/models.py` and `core/config.py` (and `docs/execution_interface.md` if you touch orders):
 
 > I'm working on a Python 3.11 project: a multi-exchange crypto paper-trading
 > simulator. My component is **[data / execution / strategy / analytics / dashboard]**
 > and lives in the folder **[folder]/**.
 >
 > Rules:
-> 1. Use ONLY the data classes in core/models.py (OrderBook, Order, Fill,
->    ArbOpportunity) to pass data between components. Import them with
->    `from core.models import ...`. Never redefine or rename them.
-> 2. Read fees, venues and symbols from core/config.py; never hard-code them.
-> 3. Prices are in USDT, quantities in BTC/ETH, timestamps in Unix milliseconds.
-> 4. Keep it simple: standard library, pandas, numpy, ccxt, streamlit, plotly only.
-> 5. Write pytest tests for anything you add, in tests/test_[component].py.
-> 6. Explain what the code does in plain English after writing it.
+> 1. Use ONLY the data classes in core/models.py (OrderBook, Trade, OrderRequest,
+>    Order, Fill, CancelResult, ExecutionEvent, ArbOpportunity) to pass data between
+>    components. Import them with `from core.models import ...`. Never redefine them.
+>    Field names: `exchange`, `trading_pair`; sides `Side.BUY`/`Side.SELL`.
+> 2. All prices, quantities, fees and balances are decimal.Decimal, never float.
+> 3. Read venue rules (fees, tick size, quantity step) from core/config.py VENUES.
+> 4. Send orders only through execution/engine.py ExecutionEngine.submit_order.
+> 5. Prices are in USDT, quantities in BTC/ETH, timestamps in Unix milliseconds.
+> 6. Keep it simple: standard library, pandas, numpy, ccxt, streamlit, plotly only.
+> 7. Write pytest tests for anything you add, in tests/test_[component].py.
+> 8. Explain what the code does in plain English after writing it.
 >
 > Here are core/models.py and core/config.py: [paste]
 
@@ -35,8 +38,8 @@ Paste this at the start of every new chat, followed by the full contents of
 
 ## Useful prompts
 
-- "Write a function that takes an `Order` and an `OrderBook` and returns a `Fill`
-  by walking the book. Handle partial fills when liquidity runs out."
+- "Using ExecutionEngine, write a function that places a LIMIT buy, waits for
+  trades, and cancels it after 30 seconds if unfilled."
 - "Explain this function line by line as if I'm new to Python."
 - "Write pytest tests for edge cases in this function: empty book, zero quantity,
   insufficient liquidity."

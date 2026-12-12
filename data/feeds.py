@@ -1,66 +1,73 @@
 """
-Starter market-data feed. Owners: Kirsten + Matthew.
+Live market-data feed. Owners: Kirsten + Matthew.
 
-This is a minimal starting point to build on: it fetches one order-book
-snapshot per exchange through CCXT's public REST API (no API keys needed)
-and converts it into the shared core.models.OrderBook format.
+Fetches order-book snapshots through CCXT's public REST API (no API keys) and
+converts them into the shared core.models.OrderBook format.
 
-Week 1 goal: make this reliable for at least two exchanges.
-Later: WebSockets, reconnection, staleness handling, storing data to SQLite.
+Next steps (playbook): WebSockets, reconnection, staleness handling, public trades
+with aggressor side (needed for passive limit fills), storing snapshots to SQLite.
 
-Note: some exchanges list BTC/USD rather than BTC/USDT (e.g. Coinbase).
-Record each exchange's symbol names in docs/exchange_notes.md and map them
-here so the rest of the system always sees the symbols in core/config.py.
+Notes from research (confirm in docs/exchange_notes.md):
+- Binance: public data also available at https://data-api.binance.vision; Binance
+  blocks many cloud/datacenter IPs, so run from a laptop.
+- Coinbase: deepest books are BTC/USD rather than BTC/USDT. If mapped, remember USDT
+  is not exactly $1.
+- Kraken: stay around 1 public request per second.
 
 Try it:   python -m data.feeds
 """
 
 from __future__ import annotations
 
+from collections import defaultdict
 from typing import Dict, List, Optional
 
 from core import config
-from core.models import OrderBook, now_ms
+from core.models import OrderBook, now_ms, to_decimal
 
-# Map our symbol -> the exchange's own symbol, where they differ.
-# Fill this in from docs/exchange_notes.md.
+# Map our trading_pair -> the exchange's own symbol, where they differ.
 SYMBOL_MAP: Dict[str, Dict[str, str]] = {
     # "coinbase": {"BTC/USDT": "BTC/USD"},
 }
 
-
-def make_exchange(venue: str):
-    import ccxt  # imported here so the rest of the repo works without it
-
-    return getattr(ccxt, venue)({"enableRateLimit": True})
+_versions: Dict[tuple, int] = defaultdict(int)
+_exchanges: Dict[str, object] = {}
 
 
-def fetch_order_book(exchange, venue: str, symbol: str, depth: int = 20) -> OrderBook:
+def make_exchange(exchange: str):
+    if exchange not in _exchanges:
+        import ccxt  # imported here so the rest of the repo works without it
+        _exchanges[exchange] = getattr(ccxt, exchange)({"enableRateLimit": True})
+    return _exchanges[exchange]
+
+
+def fetch_order_book(exchange: str, trading_pair: str, depth: int = 20) -> OrderBook:
     """Fetch one snapshot and convert it to the shared OrderBook format."""
-    exchange_symbol = SYMBOL_MAP.get(venue, {}).get(symbol, symbol)
-    raw = exchange.fetch_order_book(exchange_symbol, limit=depth)
+    raw = make_exchange(exchange).fetch_order_book(SYMBOL_MAP.get(exchange, {}).get(trading_pair, trading_pair), limit=depth)
     received = now_ms()
+    _versions[(exchange, trading_pair)] += 1
     return OrderBook(
-        venue=venue,
-        symbol=symbol,
-        timestamp_ms=raw.get("timestamp") or received,  # some exchanges omit it
-        bids=[(float(p), float(q)) for p, q, *_ in raw["bids"]],
-        asks=[(float(p), float(q)) for p, q, *_ in raw["asks"]],
-        received_ms=received,
+        exchange=exchange,
+        trading_pair=trading_pair,
+        bids=[(to_decimal(str(p)), to_decimal(str(q))) for p, q, *_ in raw["bids"]],
+        asks=[(to_decimal(str(p)), to_decimal(str(q))) for p, q, *_ in raw["asks"]],
+        receive_ms=received,
+        source_ms=raw.get("timestamp"),
+        version=_versions[(exchange, trading_pair)],
     )
 
 
-def snapshot_all(venues: Optional[List[str]] = None, symbol: str = "BTC/USDT") -> List[OrderBook]:
-    """One snapshot from each venue. Venues that fail are skipped and reported."""
+def snapshot_all(exchanges: Optional[List[str]] = None, trading_pair: str = "BTC/USDT") -> List[OrderBook]:
+    """One snapshot from each exchange. Exchanges that fail are skipped and reported."""
     books = []
-    for venue in venues or config.VENUES:
+    for ex in exchanges or list(config.VENUES):
         try:
-            books.append(fetch_order_book(make_exchange(venue), venue, symbol))
+            books.append(fetch_order_book(ex, trading_pair))
         except Exception as exc:  # keep going if one exchange is down
-            print(f"[data] {venue} failed: {exc}")
+            print(f"[data] {ex} failed: {type(exc).__name__}: {exc}")
     return books
 
 
 if __name__ == "__main__":
     for book in snapshot_all():
-        print(f"{book.venue:9s} {book.symbol}  bid {book.best_bid}  ask {book.best_ask}")
+        print(f"{book.exchange:9s} {book.trading_pair}  bid {book.best_bid}  ask {book.best_ask}")

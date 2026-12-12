@@ -1,0 +1,143 @@
+"""
+Simulated multi-exchange market. Owners: Kirsten + Matthew.
+
+A stand-in for live exchange data, so the whole system can run offline and
+reproducibly (same seed -> same market). Produces the same OrderBook and Trade
+objects as data/feeds.py, so nothing downstream can tell the difference.
+
+How it works (all parameters are illustrative, NOT calibrated to real markets):
+- One hidden "fair" BTC price follows a random walk.
+- Each exchange's mid-price chases the fair price at its own speed (some venues
+  react faster than others) plus a little noise. Gaps between venues are what
+  arbitrage feeds on.
+- Rare jumps ("black-swan" shocks) move the fair price a few percent at once;
+  slower venues lag behind, which opens bigger cross-exchange spreads.
+- Each venue shows 10 price levels a side and prints a few random public trades
+  per second at its best bid/ask, with a known aggressor side.
+
+    python -m data.simulated       # print a few seconds of simulated books
+"""
+
+from __future__ import annotations
+
+import math
+import random
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Dict, Iterator, List, Tuple, Union
+
+from core import config
+from core.models import OrderBook, Side, Trade
+
+MarketEvent = Union[OrderBook, Trade]
+
+
+@dataclass
+class VenueProfile:
+    speed: float          # fraction of the gap to fair value closed each second (1 = instant)
+    half_spread_bps: float
+    depth_btc: float      # average quantity at each level
+    noise_bps: float      # random wobble of this venue's mid each second
+    trades_per_sec: float
+
+
+DEFAULT_PROFILES = {
+    "binance": VenueProfile(speed=0.9, half_spread_bps=0.5, depth_btc=0.40, noise_bps=0.5, trades_per_sec=3.0),
+    "coinbase": VenueProfile(speed=0.6, half_spread_bps=1.0, depth_btc=0.25, noise_bps=1.0, trades_per_sec=2.0),
+    "kraken": VenueProfile(speed=0.35, half_spread_bps=1.5, depth_btc=0.20, noise_bps=1.5, trades_per_sec=1.5),
+}
+
+
+@dataclass
+class SimulatedMarket:
+    seed: int = 42
+    trading_pair: str = "BTC/USDT"
+    start_price: float = 90_000.0
+    annual_vol: float = 0.60
+    jump_prob_per_sec: float = 1 / 900      # about four shocks an hour
+    jump_size: float = 0.015                # typical shock: 1.5% of price
+    levels: int = 10
+    start_ms: int = 1_767_225_600_000       # 2026-01-01 00:00 UTC
+    profiles: Dict[str, VenueProfile] = field(default_factory=lambda: dict(DEFAULT_PROFILES))
+
+    def __post_init__(self) -> None:
+        self.rng = random.Random(self.seed)
+        self.fair = self.start_price
+        self.mids = {v: self.start_price for v in self.profiles}
+        self.version = {v: 0 for v in self.profiles}
+        self.t = 0
+        self._trade_n = 0
+        self.jumps: List[Tuple[int, float]] = []   # (time_ms, % move) for the dashboard
+        self.sigma = self.annual_vol / math.sqrt(365 * 24 * 3600)
+
+    def _tick(self, venue: str) -> Decimal:
+        return config.VENUES[venue].tick_size if venue in config.VENUES else Decimal("0.01")
+
+    def _price(self, x: float, venue: str) -> Decimal:
+        tick = self._tick(venue)
+        return (Decimal(repr(x)) / tick).to_integral_value() * tick
+
+    def _qty(self, x: float) -> Decimal:
+        return Decimal(repr(round(max(x, 0.0001), 4)))
+
+    def step(self) -> List[MarketEvent]:
+        """Advance one second; return the new books and trades."""
+        self.t += 1
+        now = self.start_ms + self.t * 1000
+        self.fair *= math.exp(self.rng.gauss(0, self.sigma))
+        if self.rng.random() < self.jump_prob_per_sec:
+            move = self.rng.gauss(0, self.jump_size)
+            self.fair *= 1 + move
+            self.jumps.append((now, move * 100))
+
+        events: List[MarketEvent] = []
+        for v, prof in self.profiles.items():
+            m = self.mids[v]
+            m += prof.speed * (self.fair - m)
+            m *= 1 + self.rng.gauss(0, prof.noise_bps / 10_000)
+            self.mids[v] = m
+            half = m * prof.half_spread_bps / 10_000
+            tick = float(self._tick(v))
+            bid0 = self._price(m - max(half, tick), v)
+            ask0 = self._price(m + max(half, tick), v)
+            if ask0 <= bid0:
+                ask0 = bid0 + self._tick(v)
+            bids, asks = [], []
+            for k in range(self.levels):
+                step = self._tick(v) * Decimal(1 + k * 2)
+                size = self.rng.expovariate(1 / (prof.depth_btc * (1 + 0.5 * k)))
+                bids.append((bid0 - step * k, self._qty(size)))
+                size = self.rng.expovariate(1 / (prof.depth_btc * (1 + 0.5 * k)))
+                asks.append((ask0 + step * k, self._qty(size)))
+            self.version[v] += 1
+            book = OrderBook(v, self.trading_pair, bids, asks, receive_ms=now, source_ms=now, version=self.version[v])
+            events.append(book)
+            n = self._poisson(prof.trades_per_sec)
+            for _ in range(n):
+                self._trade_n += 1
+                aggressor = Side.BUY if self.rng.random() < 0.5 else Side.SELL
+                px = book.best_ask if aggressor is Side.BUY else book.best_bid
+                events.append(Trade(v, self.trading_pair, f"{v}-{self._trade_n}", px,
+                                    self._qty(self.rng.expovariate(1 / 0.05)), now, aggressor))
+        return events
+
+    def _poisson(self, lam: float) -> int:
+        l, k, p = math.exp(-lam), 0, 1.0
+        while True:
+            p *= self.rng.random()
+            if p <= l:
+                return k
+            k += 1
+
+    def run(self, seconds: int) -> Iterator[List[MarketEvent]]:
+        for _ in range(seconds):
+            yield self.step()
+
+
+if __name__ == "__main__":
+    m = SimulatedMarket()
+    for events in m.run(3):
+        for e in events:
+            if isinstance(e, OrderBook):
+                print(f"{e.exchange:9s} v{e.version}  bid {e.best_bid}  ask {e.best_ask}")
+        print()

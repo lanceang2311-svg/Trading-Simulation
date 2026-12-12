@@ -1,6 +1,6 @@
 ccxt>=4.0
 pandas>=2.0
 numpy>=1.26
-streamlit>=1.30
+streamlit>=1.50
 plotly>=5.18
 pytest>=8.0
